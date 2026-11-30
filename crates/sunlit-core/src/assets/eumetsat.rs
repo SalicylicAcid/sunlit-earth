@@ -62,8 +62,8 @@ pub(crate) const TILE_PX: u32 = 512;
 /// concurrent requests — well inside the service's rate limit, which delays
 /// excess requests by a second rather than refusing them.
 pub(crate) const TILE_WORKERS: u32 = 4;
-/// How often a download refreshes its progress line: often enough to look
-/// alive, rare enough that the status event stays a rarity.
+/// How often a download refreshes its row: often enough to look alive, rare
+/// enough that the status event stays a rarity.
 const DOWNLOAD_REPORT_EVERY: Duration = Duration::from_millis(500);
 /// How often a tile's retry nap looks at the user stop.
 const REST_SLICE: Duration = Duration::from_millis(100);
@@ -87,8 +87,8 @@ pub(crate) fn speed_text(bytes_per_second: f64) -> String {
     }
 }
 
-/// A hemisphere's name with its first letter capitalized, so a progress
-/// sentence starts the way a sentence does.
+/// A hemisphere's name with its first letter capitalized, so its status row
+/// starts the way a sentence does.
 fn sentence_name(name: &str) -> &str {
     match name {
         "west" => "West",
@@ -466,6 +466,90 @@ pub(crate) enum FetchError {
     Permanent(String),
 }
 
+/// One hemisphere's live download figures, as its status row shows them.
+///
+/// Kept as fields rather than as a sentence: the row reads name, completion,
+/// bytes and rate in that order every time it is redrawn, so updating one
+/// figure cannot make the line change shape, and the two hemispheres each
+/// keep a row of their own instead of taking turns on one line.
+#[derive(Clone, Copy, Default)]
+struct HemisphereProgress {
+    /// Whether a download owns this slot. A round that is not downloading
+    /// leaves both slots dark, and the status shows the phase alone.
+    live: bool,
+    /// Tiles that landed, out of the grid's total.
+    done: usize,
+    /// Tiles in the grid; fixed for the round, seeded when it starts.
+    total: usize,
+    /// Bytes every tile request has read for this hemisphere: the whole
+    /// grid's traffic, retries included.
+    bytes: usize,
+    /// Bytes per second over the last report interval.
+    speed: f64,
+}
+
+impl HemisphereProgress {
+    /// The status row: name, completion, bytes, rate. All four are always
+    /// present, so a row that moves a figure keeps its shape.
+    fn row(&self, name: &str) -> String {
+        format!(
+            "{name} {}/{} tiles · {} · {}",
+            self.done,
+            self.total,
+            mib(self.bytes),
+            speed_text(self.speed)
+        )
+    }
+}
+
+/// The figures one hemisphere's tile workers share while they download: the
+/// tiles that landed, the bytes all of them have read, and the sample the
+/// aggregate rate is measured against.
+///
+/// Aggregating is what keeps a row steady. Four per-tile figures taking turns
+/// would jump between one tile's bytes and another's, and one tile's figure
+/// says nothing about the hemisphere; the sum only ever grows. The sample's
+/// gate lets one worker per [`DOWNLOAD_REPORT_EVERY`] publish, so the status
+/// moves half as often as it would with every worker reporting.
+struct TileMeter {
+    done: AtomicUsize,
+    bytes: AtomicUsize,
+    sample: Mutex<(Instant, usize)>,
+}
+
+impl TileMeter {
+    fn new() -> Self {
+        Self {
+            done: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            sample: Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    /// Add one read's bytes. At most one caller per report interval gets the
+    /// hemisphere's totals back — the bytes read so far and the rate over
+    /// the interval just past — and every other caller gets `None`.
+    fn add(&self, read: usize) -> Option<(usize, f64)> {
+        let bytes = self.bytes.fetch_add(read, Ordering::Relaxed) + read;
+        let mut sample = self.sample.try_lock().ok()?;
+        let elapsed = sample.0.elapsed();
+        if elapsed < DOWNLOAD_REPORT_EVERY {
+            return None;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a byte count is far inside the f64 mantissa"
+        )]
+        let speed = (bytes - sample.1) as f64 / elapsed.as_secs_f64();
+        *sample = (Instant::now(), bytes);
+        Some((bytes, speed))
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
 /// The native cloud source: one worker thread fetches both hemispheres of a
 /// round sequentially and only a complete pair produces a new image.
 ///
@@ -501,10 +585,10 @@ pub struct EumetsatCloudSource {
     /// What the round is doing right now, for the UI's source status: set at
     /// the pipeline's visible phases and cleared once the map is ready.
     phase: Mutex<String>,
-    /// Each hemisphere's download line (bytes, speed, percent), written by the
-    /// two fetch threads and composed into the status as they move. One slot
-    /// per hemisphere, in [`HEMISPHERES`] order.
-    progress: Mutex<[Option<String>; 2]>,
+    /// Each hemisphere's live download figures, written by that hemisphere's
+    /// tile workers and composed into one row per hemisphere by the status.
+    /// One slot per hemisphere, in [`HEMISPHERES`] order.
+    progress: Mutex<[HemisphereProgress; 2]>,
     /// The user stop the fetch worker hands over: set while a running round
     /// is wanted gone, checked between tiles and inside every chunk read so a
     /// stop lands within a second rather than at the round budget. Behind a
@@ -617,7 +701,7 @@ impl EumetsatCloudSource {
         // deadline: the two requests share nothing but the budget, so a slow
         // west no longer holds the east's start. Only a complete pair goes on
         // to processing, so no half a map is ever stitched to history.
-        self.set_phase("Downloading the two hemispheres.");
+        self.begin_download(px);
         let (west, east) = std::thread::scope(|scope| {
             let west = scope.spawn(|| {
                 self.fetch_hemisphere(HEMISPHERES[0].0, 0, HEMISPHERES[0].1, px, deadline)
@@ -692,7 +776,7 @@ impl EumetsatCloudSource {
             round: Mutex::new(None),
             retry_delays: RETRY_DELAYS,
             phase: Mutex::new(String::new()),
-            progress: Mutex::new([None, None]),
+            progress: Mutex::new([HemisphereProgress::default(); 2]),
             cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             agent,
         }
@@ -707,20 +791,52 @@ impl EumetsatCloudSource {
     }
 
     /// Set the round's visible phase; an empty string clears it. The download
-    /// progress lines belong to the download phase and go with it.
+    /// rows belong to the download phase and go with it.
     fn set_phase(&self, phase: &str) {
-        phase.clone_into(&mut self.phase.lock().unwrap_or_else(PoisonError::into_inner));
-        *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = [None, None];
+        self.set_phase_with(phase, [HemisphereProgress::default(); 2]);
     }
 
-    /// Set one hemisphere's download line. The slots are per hemisphere, in
-    /// [`HEMISPHERES`] order, so the two parallel fetch threads never fight
-    /// over one string; the status composes the phase and both lines when it
-    /// is read.
-    fn set_progress(&self, index: usize, line: &str) {
+    /// Set the phase and the rows that belong to it as one step: the phase
+    /// lock is held across both writes, and `status` reads them in the same
+    /// order, so a reader never sees the new phase beside the old rows or an
+    /// empty line where a row is about to be seeded.
+    fn set_phase_with(&self, phase: &str, rows: [HemisphereProgress; 2]) {
+        let mut current = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.clone_into(&mut current);
+        *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = rows;
+    }
+
+    /// Start the download phase: the phase line, then a seeded row for each
+    /// hemisphere. Both rows are up before the first tile is asked for, so the
+    /// download never begins as one line and turns into another.
+    fn begin_download(&self, px: u32) {
+        let tiles = usize::try_from(tiles_per_side(px)).expect("a tile count fits a usize");
+        let seeded = HemisphereProgress {
+            live: true,
+            total: tiles * tiles,
+            ..HemisphereProgress::default()
+        };
+        self.set_phase_with("Downloading the two hemispheres.", [seeded; 2]);
+    }
+
+    /// Publish one hemisphere's figures. `speed` is `None` when only the tile
+    /// count moved — a tile landed, no report interval has passed — and the
+    /// rate the row already shows still stands, so the rate column does not
+    /// blink between one tile's completion and the next sample.
+    fn report_download(&self, index: usize, done: usize, bytes: usize, speed: Option<f64>) {
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = progress.get_mut(index) {
-            slot.replace(line.to_owned());
+        let Some(row) = progress.get_mut(index) else {
+            return;
+        };
+        // A row whose phase has passed takes no late report: the next phase
+        // owns the status, and a stale "64/64 tiles" must not outlive it.
+        if !row.live {
+            return;
+        }
+        row.done = done;
+        row.bytes = bytes;
+        if let Some(speed) = speed {
+            row.speed = speed;
         }
     }
 
@@ -791,10 +907,6 @@ impl EumetsatCloudSource {
     ///
     /// Returns the stitched hemisphere re-encoded as PNG — what the raw pair
     /// stores — beside the decoded map. No tile starts after `deadline`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the pool's two passes and their abort checks read better as one body"
-    )]
     fn fetch_hemisphere(
         &self,
         name: &str,
@@ -807,7 +919,7 @@ impl EumetsatCloudSource {
         let tile_px = px / tiles;
         let total = (tiles * tiles) as usize;
         let canvas = Mutex::new(vec![0.0f32; (px * px) as usize]);
-        let done = AtomicUsize::new(0);
+        let meter = TileMeter::new();
         let mut queue: Vec<(u32, u32)> = {
             let coords = |i: u32| (0..i).flat_map(move |r| (0..i).map(move |c| (r, c)));
             coords(tiles).collect()
@@ -839,19 +951,16 @@ impl EumetsatCloudSource {
                             else {
                                 return;
                             };
-                            match self
-                                .fetch_tile(name, index, bbox, row, col, tiles, tile_px, deadline)
-                            {
+                            match self.fetch_tile(
+                                name, index, bbox, row, col, tiles, tile_px, deadline, &meter,
+                            ) {
                                 Ok(tile) => {
                                     let mut grid =
                                         canvas.lock().unwrap_or_else(PoisonError::into_inner);
                                     paste_tile(&mut grid, px, &tile, row, col, tile_px, tiles);
                                     drop(grid);
-                                    let done = done.fetch_add(1, Ordering::SeqCst) + 1;
-                                    self.set_progress(
-                                        index,
-                                        &format!("{}: {done}/{total} tiles.", sentence_name(name)),
-                                    );
+                                    let done = meter.done.fetch_add(1, Ordering::SeqCst) + 1;
+                                    self.report_download(index, done, meter.bytes(), None);
                                 }
                                 Err(FetchError::Permanent(message)) => {
                                     abort.store(true, Ordering::SeqCst);
@@ -892,7 +1001,7 @@ impl EumetsatCloudSource {
                 let png = encode_png(&map);
                 return Ok((png, map));
             }
-            let shortfall = total - done.load(Ordering::SeqCst) - failed.len();
+            let shortfall = total - meter.done.load(Ordering::SeqCst) - failed.len();
             if shortfall > 0 {
                 return Err(format!(
                     "EUMETSAT {name} hemisphere: the round budget is spent with {shortfall}/{total} tiles unfetched"
@@ -934,6 +1043,7 @@ impl EumetsatCloudSource {
         tiles: u32,
         tile_px: u32,
         deadline: Instant,
+        meter: &TileMeter,
     ) -> Result<GrayMap, FetchError> {
         let tile_bbox = sub_bbox(bbox, row, col, tiles);
         let mut url = build_wms_url(&tile_bbox, tile_px);
@@ -955,7 +1065,7 @@ impl EumetsatCloudSource {
                     "the round budget is spent before attempt {attempt}".to_owned(),
                 ));
             }
-            match self.request_hemisphere(name, index, &url, tile_px, MAX_BODY_BYTES) {
+            match self.request_hemisphere(index, &url, tile_px, MAX_BODY_BYTES, meter) {
                 Ok((_, map)) => return Ok(map),
                 Err(FetchError::Permanent(message)) => {
                     return Err(FetchError::Permanent(format!(
@@ -999,17 +1109,16 @@ impl EumetsatCloudSource {
         unreachable!("every loop path returns")
     }
 
-    /// One attempt of one hemisphere: request, classify, read with live
-    /// progress, validate.
+    /// One attempt of one tile: request, classify, read with live progress,
+    /// validate.
     fn request_hemisphere(
         &self,
-        name: &str,
         index: usize,
         url: &str,
         px: u32,
         max_body: u64,
+        meter: &TileMeter,
     ) -> Result<(Vec<u8>, GrayMap), FetchError> {
-        let label = sentence_name(name);
         let mut response = self
             .agent
             .get(url)
@@ -1035,9 +1144,6 @@ impl EumetsatCloudSource {
                 "the service answered {content_type:?}, not an image"
             )));
         }
-        // Read incrementally and report the round's progress as it moves:
-        // bytes and speed while the length is unknown, a percent beside them
-        // once Content-Length says how big the map is.
         let total = response
             .headers()
             .get("Content-Length")
@@ -1050,8 +1156,6 @@ impl EumetsatCloudSource {
         )]
         let capacity = total.map_or(1 << 20, |n| (n as usize).min(64 << 20));
         let mut body = Vec::with_capacity(capacity);
-        let request_started = Instant::now();
-        let mut last_report = Instant::now();
         loop {
             use std::io::Read as _;
             // The stop is checked once per chunk, so a stop lands within
@@ -1081,36 +1185,17 @@ impl EumetsatCloudSource {
                 break;
             }
             body.extend_from_slice(&chunk[..read]);
-            if last_report.elapsed() >= DOWNLOAD_REPORT_EVERY {
-                last_report = Instant::now();
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "a byte count is far inside the f64 mantissa"
-                )]
-                let speed = body.len() as f64 / request_started.elapsed().as_secs_f64();
-                let line = match total.filter(|&total| total > 0) {
-                    Some(total) => {
-                        #[expect(
-                            clippy::cast_precision_loss,
-                            reason = "a byte count is far inside the f64 mantissa"
-                        )]
-                        let percent = body.len() as f64 / total as f64 * 100.0;
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "the length header was parsed from bytes the cap bounds"
-                        )]
-                        let total = total as usize;
-                        format!(
-                            "{label}: {} of {} ({}), {:.0}%.",
-                            mib(body.len()),
-                            mib(total),
-                            speed_text(speed),
-                            percent
-                        )
-                    }
-                    None => format!("{label}: {} ({}).", mib(body.len()), speed_text(speed)),
-                };
-                self.set_progress(index, &line);
+            // The hemisphere's row is refreshed at most once per report
+            // interval, by whichever worker passes the meter's gate: the
+            // figures are the whole grid's, so the row only ever grows and
+            // one tile finishing another's read cannot move it backwards.
+            if let Some((bytes, speed)) = meter.add(read) {
+                self.report_download(
+                    index,
+                    meter.done.load(Ordering::Relaxed),
+                    bytes,
+                    Some(speed),
+                );
             }
         }
         let map = decode_png(&body, px).map_err(FetchError::Permanent)?;
@@ -1137,13 +1222,21 @@ impl CloudSource for EumetsatCloudSource {
     fn status(&self) -> Option<String> {
         let phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         let progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let parts: Vec<&str> = progress.iter().flatten().map(String::as_str).collect();
-        if parts.is_empty() {
+        // One row per hemisphere, each on a line of its own: the panel's wrap
+        // cannot reflow one row into the other, and a row whose figures move
+        // keeps every field where it was.
+        let rows: Vec<String> = progress
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.live)
+            .map(|(index, row)| row.row(sentence_name(HEMISPHERES[index].0)))
+            .collect();
+        if rows.is_empty() {
             (!phase.is_empty()).then(|| phase.clone())
         } else if phase.is_empty() {
-            Some(parts.join(" "))
+            Some(rows.join("\n"))
         } else {
-            Some(format!("{phase} {}", parts.join(" ")))
+            Some(format!("{phase}\n{}", rows.join("\n")))
         }
     }
 
@@ -2129,7 +2222,8 @@ mod tests {
         let (agent, calls) = stub_agent(|_| Ok(png_response(16, 128)));
         source.agent = agent;
         let url = build_wms_url("-90,-180,90,0", 16);
-        let Err(error) = source.request_hemisphere("west", 0, &url, 16, 8) else {
+        let meter = TileMeter::new();
+        let Err(error) = source.request_hemisphere(0, &url, 16, 8, &meter) else {
             panic!("a body past the cap was read");
         };
         let FetchError::Permanent(message) = error else {
@@ -2816,30 +2910,81 @@ mod tests {
     }
 
     #[test]
-    fn the_status_composes_the_phase_and_the_download_lines() {
+    fn the_status_lays_the_phase_and_one_row_per_hemisphere_out() {
         let source = EumetsatCloudSource::new(EumetsatSettings::default(), None);
         assert_eq!(source.status(), None, "an idle source says nothing");
-        source.set_phase("Downloading the two hemispheres.");
+        // The download seeds both rows before the first tile is asked for, so
+        // the block is laid out whole from its first moment.
+        source.begin_download(2048);
         assert_eq!(
             source.status().as_deref(),
-            Some("Downloading the two hemispheres.")
+            Some(
+                "Downloading the two hemispheres.\n\
+                 West 0/16 tiles · 0.0 MiB · 0 KiB/s\n\
+                 East 0/16 tiles · 0.0 MiB · 0 KiB/s"
+            )
         );
-        source.set_progress(0, "West: 1.2 of 2.8 MiB (450 KiB/s), 43%.");
+
+        // A tile landing and a transfer sample both write the same row: name,
+        // completion, bytes, rate. Neither changes the row's shape, and one
+        // hemisphere never takes over the other's line.
+        source.report_download(0, 3, 720_000, Some(1.2 * 1024.0 * 1024.0));
+        source.report_download(1, 1, 240_000, Some(900.0 * 1024.0));
+        let status = source.status().expect("both rows are up");
+        let rows: Vec<&str> = status.lines().collect();
         assert_eq!(
-            source.status().as_deref(),
-            Some("Downloading the two hemispheres. West: 1.2 of 2.8 MiB (450 KiB/s), 43%.")
+            rows,
+            [
+                "Downloading the two hemispheres.",
+                "West 3/16 tiles · 0.7 MiB · 1.2 MiB/s",
+                "East 1/16 tiles · 0.2 MiB · 900 KiB/s",
+            ],
+            "{status}"
         );
-        source.set_progress(1, "East: 0.3 of 2.8 MiB (120 KiB/s), 11%.");
-        let status = source.status().expect("both lines are up");
-        assert!(status.contains("West: 1.2"), "{status}");
-        assert!(status.contains("East: 0.3"), "{status}");
-        // A phase change ends the download lines with it.
+
+        // A tile that lands without a fresh sample leaves the rate standing
+        // rather than blanking it.
+        source.report_download(0, 4, 960_000, None);
+        let status = source.status().expect("the rows are up");
+        assert!(
+            status.contains("West 4/16 tiles · 0.9 MiB · 1.2 MiB/s"),
+            "{status}"
+        );
+
+        // A phase change takes the rows with it, and a late report from the
+        // round that owned them cannot bring one back.
         source.set_phase("Processing locally.");
+        source.report_download(0, 16, 3_000_000, Some(1024.0));
         assert_eq!(
             source.status().as_deref(),
             Some("Processing locally."),
-            "stale download lines must not survive into the next phase"
+            "a stale row must not outlive its phase"
         );
+    }
+
+    #[test]
+    fn the_tile_meter_sums_the_grid_and_samples_at_the_report_interval() {
+        let meter = TileMeter {
+            done: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            sample: Mutex::new((
+                Instant::now()
+                    .checked_sub(DOWNLOAD_REPORT_EVERY)
+                    .expect("half a second ago is representable"),
+                0,
+            )),
+        };
+        let (bytes, speed) = meter
+            .add(1024)
+            .expect("the first read past the interval reports");
+        assert_eq!(bytes, 1024);
+        assert!(speed > 0.0);
+        assert_eq!(
+            meter.add(1024),
+            None,
+            "a second read inside the interval reports nothing"
+        );
+        assert_eq!(meter.bytes(), 2048, "bytes accumulate between reports");
     }
 
     #[test]
