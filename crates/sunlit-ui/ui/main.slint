@@ -1930,46 +1930,38 @@ export component MainWindow inherits Window {
 
                                     SettingCombo {
                                         label: "Keep history";
+                                        hint: "How long the archive keeps rounds it fetched on its own. Rounds the time bar has visited are pinned and stand outside this window; the size limit takes them last of all.";
                                         indent: 8px;
                                         model: ["24 hours", "3 days", "7 days", "30 days", "1 year", "Unlimited"];
                                         current-index <=> root.cloud-history-index;
                                         selected => { root.cloud-history-changed(); }
-                                        Tooltip {
-                                            Hint { text: "How long the archive keeps rounds it fetched on its own. Rounds the time bar has visited are pinned and stand outside this window; the size limit takes them last of all."; }
-                                        }
                                     }
 
                                     SettingCombo {
                                         label: "Cache imagery";
+                                        hint: "Raw only keeps each round's original imagery and re-derives the map on serve; Raw + rendered also keeps the map, so a revisit is instant.";
                                         indent: 8px;
                                         model: ["Raw + rendered", "Raw only"];
                                         current-index <=> root.cloud-cache-index;
                                         selected => { root.cloud-cache-changed(); }
-                                        Tooltip {
-                                            Hint { text: "Raw only keeps each round's original imagery and re-derives the map on serve; Raw + rendered also keeps the map, so a revisit is instant."; }
-                                        }
                                     }
 
                                     SettingCombo {
                                         label: "Archive size limit";
+                                        hint: "The disk the per-round archive may hold. Swept oldest first, unpinned rounds before pinned ones.";
                                         indent: 8px;
                                         model: ["Unlimited", "1 GB", "5 GB", "20 GB", "50 GB"];
                                         current-index <=> root.cloud-budget-index;
                                         selected => { root.cloud-budget-changed(); }
-                                        Tooltip {
-                                            Hint { text: "The disk the per-round archive may hold. Swept oldest first, unpinned rounds before pinned ones."; }
-                                        }
                                     }
 
                                     SettingCombo {
                                         label: "Missing imagery";
+                                        hint: "What the layer does where no archived round covers the time bar: fetch the covering round about a second after you stop, fetch it only on Fetch, or never fetch.";
                                         indent: 8px;
                                         model: ["Fetch automatically", "Fetch on press", "Show without clouds"];
                                         current-index <=> root.cloud-backfill-index;
                                         selected => { root.cloud-backfill-changed(); }
-                                        Tooltip {
-                                            Hint { text: "What the layer does where no archived round covers the time bar: fetch the covering round about a second after you stop, fetch it only on Fetch, or never fetch."; }
-                                        }
                                     }
 
 
